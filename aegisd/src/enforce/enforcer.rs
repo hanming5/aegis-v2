@@ -921,7 +921,14 @@ impl Enforcer {
         let found = self.find_rules(&prior, &unit);
         // A frozen cgroup still takes SIGKILL.
         let r = self.sys.kill(&unit);
-        acts.push(act("kill", Some(&unit), vec![], r.map(|_| None)));
+        let mut a = act("kill", Some(&unit), vec![], r.map(|_| None));
+        // An emptied scope is unloaded by systemd, so the kill fails
+        // with nothing left to kill: the end the admin asked for.
+        if !a.ok && matches!(self.sys.is_populated(QUARANTINE_SLICE, &unit), Ok(false)) {
+            a.ok = true;
+            a.detail = Some("nothing left to kill".into());
+        }
+        acts.push(a);
         let gone = self.remove_rules(found, &unit, &mut acts);
         acts.extend(self.unobserve(id, "killed", false));
         self.conclude(id, acts, format!("killed {id}{gone}"))
@@ -4104,6 +4111,87 @@ mod tests {
         assert_eq!(last_act(&f).detail.as_deref(), Some("killed"));
         // The address is free for the next tree.
         assert!(f.e.observing.is_empty());
+    }
+
+    /// systemd drops a scope once its last process exits, so every
+    /// systemctl call on it fails "not loaded".
+    fn unit_unloaded(prog: &str, a: &[String]) -> Result<String> {
+        if a.first()
+            .is_some_and(|s| matches!(s.as_str(), "freeze" | "thaw" | "kill"))
+        {
+            CALLS.with(|c| c.borrow_mut().push([&[prog.to_string()], a].concat()));
+            bail!("systemctl {}: exit Some(5): Unit x.scope not loaded.", a[0])
+        }
+        ok(prog, a)
+    }
+
+    #[test]
+    fn kill_and_release_of_an_observed_tree_that_already_exited_end_it() {
+        for kill in [true, false] {
+            let mut f = hp(&format!("hp-exited-{kill}"), ok);
+            observe(&mut f, &[10]);
+            f.e.holds.hold(k(12)).unwrap();
+            f.e.holds.open(k(12), 99).unwrap();
+            f.e.sys = Systemd::with(unit_unloaded, alive).with_events(no_cgroup);
+            take();
+            let id = f.id.clone();
+            let r = run_reply(&mut f.e, |reply| {
+                if kill {
+                    EnforceJob::Kill { id, reply }
+                } else {
+                    EnforceJob::Release { id, reply }
+                }
+            });
+            assert!(r.is_ok(), "kill={kill}: {r:?}");
+            let acts = f.incident().actions;
+            assert!(acts.iter().all(|a| a.ok), "kill={kill}: {acts:?}");
+            assert_eq!(
+                summary(&f).as_deref(),
+                Some(if kill { "killed" } else { "released" })
+            );
+            assert_eq!(f.e.holds.held(), 0);
+            assert!(shaped().iter().all(|r| r.1 == SLICE_RULE));
+            assert!(f.e.observing.is_empty());
+            assert!(acts.iter().any(|a| a.kind == "honeypot_close"));
+        }
+    }
+
+    fn events_denied(_: &str) -> Result<String> {
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+    }
+
+    #[test]
+    fn a_failed_kill_stays_failed_unless_the_scope_is_known_empty() {
+        // Still populated, or the read itself failed: fail closed.
+        for (name, events) in [
+            ("populated", frozen as fn(&str) -> Result<String>),
+            ("unreadable", events_denied),
+        ] {
+            let mut f = hp(&format!("hp-kill-{name}"), ok);
+            observe(&mut f, &[10]);
+            f.e.sys = Systemd::with(unit_unloaded, alive).with_events(events);
+            let id = f.id.clone();
+            let r = run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply });
+            assert!(r.unwrap_err().contains("kill"), "{name}");
+            let acts = f.incident().actions;
+            assert!(acts.iter().any(|a| a.kind == "kill" && !a.ok), "{name}");
+            assert_ne!(summary(&f).as_deref(), Some("killed"), "{name}");
+        }
+    }
+
+    #[test]
+    fn kill_of_an_empty_quarantined_scope_in_drop_mode_is_nothing_to_kill() {
+        let (mut f, _) = quarantined("kill-q-empty");
+        f.e.sys = Systemd::with(unit_unloaded, alive).with_events(no_cgroup);
+        let id = f.id.clone();
+        let r = run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply });
+        assert_eq!(r, Ok(format!("killed {}", f.id)));
+        let a = f.incident().actions;
+        let kill = a.iter().find(|a| a.kind == "kill").unwrap();
+        assert!(kill.ok);
+        assert_eq!(kill.detail.as_deref(), Some("nothing left to kill"));
+        assert!(a.iter().all(|a| a.ok));
+        assert_eq!(summary(&f).as_deref(), Some("killed"));
     }
 
     #[test]
