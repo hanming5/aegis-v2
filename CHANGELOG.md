@@ -13,6 +13,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `/var/lib/aegis-honeypot/spool` so aegisd can clear it, and rpm
   counted that as a mode change. The mode is still 0770 and the ACL is
   unchanged; the spool is now left out of the mode check.
+- `aegisd --check-config` accepted an OTLP endpoint or webhook URL with
+  no host, such as `http:///v1/logs` or `https://:8443/hook`, and every
+  export then failed at runtime. It now refuses them with "has no
+  host". A URL with a space gets its own message too, instead of one
+  that said it was empty or had control characters.
 
 ## [0.3.0] - 2026-12-02
 
