@@ -121,7 +121,8 @@ So a verdict is history. A tree you released still says `quarantined`.
 For what's in place now, `aegisctl incidents list` has a `STATE` column
 from v0.2.1, worked out from `actions` and the boot: `throttled`,
 `quarantined`, `observing` (from v0.3.0: quarantined and running in
-[honeypot mode](honeypot.md)), or `held` (kernel holds only) while it's
+[honeypot mode](honeypot.md)), `boxed` (from v0.4.0: its copy running
+in a [box](#the-box)), or `held` (kernel holds only) while it's
 on, then
 `released`, `killed` or `expired` once it's over, and `-` if nothing was
 ever enforced. [aegisctl](aegisctl.md#incidents-list) has the full table.
@@ -215,6 +216,135 @@ records them with the reason in `detail`.
 `quarantine.network is now "drop"`, `the honeypot ports changed`,
 `aegisd restarted`, `released`, `killed`, the reason the honeypot
 counts as down, or `a process in the tree could not be held`.
+
+### The box
+
+From v0.4.0, with `filesystem = "overlay"` in enforce mode, a quarantined
+tree can carry on as a copy of itself in a box. The copy gets its own
+scope, `aegis-incident-<id>-b.scope`, and its writes land in a scratch
+image under `box/` in the incident's directory, never in your files. A
+helper, `aegis-box`, does the copying. aegisd decides, records every
+step here, and keeps the original frozen until the copy is ready.
+
+Before the helper is even started, the tree is held, moved, frozen and
+cut off, exactly as a drop-mode quarantine is, and the incident already
+says `quarantined`. That's the floor. Whatever goes wrong later, the
+tree ends up back there.
+
+| Value         | Meaning                                                     |
+| ------------- | ----------------------------------------------------------- |
+| `box`         | whether the tree was tried; `detail` or `error` says why    |
+| `dumping`     | the holds set for criu to dump the tree, then cleared       |
+| `box_check`   | the helper's checks on the tree                             |
+| `box_build`   | the image, the mounts and the box's own first process       |
+| `box_dump`    | criu's copy of the frozen tree                              |
+| `box_restore` | the copy restored in the box, stopped                       |
+| `box_verify`  | each copy checked against its original                      |
+| `box_timeout` | the helper didn't answer within 120 seconds and was stopped |
+| `box_arm`     | the box contained in the kernel; the copies still stopped   |
+| `box_cutover` | the original killed, its drop rule and holds gone           |
+| `box_open`    | the copies let run                                          |
+| `box_close`   | the box's processes killed; `detail` says why               |
+
+A migration that worked reads `hold`, `box`, `scope`, `freeze`,
+`nft_drop`, `dumping` twice (`detail` "on, for criu" and its pid,
+then "off"), `box_build`, `box_dump`, `box_restore`, `box_verify`,
+`box_arm`, `nft_remove`, `unhold`, `box_cutover` and `box_open`. STATE
+says `boxed`. The box's first process joins `process_tree` as
+`aegis-box`, with `verification` `box init`, so whatever starts in the
+box belongs to the incident. `box_arm` also puts the `[throttle]` CPU
+quota on the box. The dump under `box/criu/` holds the tree's whole
+memory, secrets included, so it's deleted once the original has gone,
+unless `[box] keep_images = true`.
+
+A tree that isn't tried gets what v0.3.0 would have done with your
+`network` setting, and a failed `box` entry says why: `[box]
+max_incidents` boxes in use already, a process aegisd couldn't hold,
+or a resident size that won't fit under `max_memory_mb` with 128 MiB
+to spare, or on a host without that much free memory and 256 MiB more.
+
+#### When a migration fails
+
+Any stage can fail, and the result is always the same: the tree is
+back at the floor, held, frozen in its `-q` scope with its network
+dropped. The stage that failed is in `actions` with the helper's
+reason, and like any enforcement failure it goes out to telemetry.
+aegisd stops the helper, kills anything left in the `-b` scope, and
+asks the helper to take down what it built. A box that won't empty
+stays contained: aegisd kills it again every 10 seconds, and only once
+it's empty takes it out of the kernel's box map and asks for the
+teardown. Rename criu away and you'd
+find this in `actions`:
+
+```json
+{
+  "kind": "box_check",
+  "ok": false,
+  "error": "criu: No such file or directory (os error 2)"
+}
+```
+
+The helper also checks for room on the incident filesystem: the dump,
+the image and 1 GiB to spare. Short of that, it's a failed `box_check`
+too, so such a tree stays frozen. In honeypot mode that means frozen,
+not observed: aegisd can't see free space itself, so the tree had
+already been tried for a box.
+
+Two more checks come just before cutover. If the tree's `-q` scope now
+holds a process the dump never saw (one that joined the tree while the
+helper worked), cutting over would kill it with no copy. And if the
+scope isn't frozen any more, the original may have moved on since its
+dump. Either way aegisd doesn't cut over: it freezes the scope again,
+kills the box, which hasn't run yet, and leaves everything in `-q` held
+and frozen. A failed `box_cutover` says which, with `detail` "tree
+changed during migration" or "original not frozen at cutover". The
+original was never sent its kill, so you can release it as usual.
+
+You can release a tree whose migration failed, as you would any
+quarantine. Except one: if the failed stage has `detail`
+`not resumable`, criu was stopped partway through the dump, and the
+original may still carry criu's code. aegisd won't let that run again.
+Release is refused with the reason; kill it instead.
+
+#### A cutover that's still waiting
+
+Cutover sends the original SIGKILL and gives every process of it five
+seconds to die. A process stuck in the kernel can take longer, and so
+can a kill that fails after signalling part of the tree. aegisd never
+kills the box over that. The copies stay stopped, the original stays
+frozen with its drop rule, and one failed `box_cutover` with `detail`
+"kill sent, original not yet gone" goes on the record. Every 10 seconds
+aegisd sends the kill again, to the original's processes alone and
+never to `-q`. Each one still alive gets SIGKILL directly, and only
+after aegisd has checked, holding a handle on the process, that it
+started when the original did. A pid that has since gone to someone
+else is never signalled. A process counts as dead only when `/proc`
+says it's gone or is someone else's now, or it's a zombie with no live
+thread. A read that fails any other way counts as alive. The moment
+the last of them is dead, aegisd finishes the cutover and opens the
+box. Until then STATE says `quarantined`.
+
+It's every process of the original that counts, not the scope: one
+moved out of `-q` before the kill still holds the cutover back. And a
+newcomer that joins `-q` while the cutover waits doesn't stop it. The
+original is already dying and the copy is all that will be left, so
+the box opens anyway. The newcomer stays in `-q`, held and frozen,
+with `-q`'s drop rule kept, and the `box_cutover` entry names it in
+its `detail`. Release is refused, and the reply names what's in `-q`.
+`aegisctl incidents kill` ends the newcomer and the box together. To
+end only the newcomer and keep the box running, kill its scope
+yourself:
+
+```sh
+systemctl kill --signal=SIGKILL aegis-incident-<id>-q.scope
+```
+
+The original has had its kill by now, so you can't release it. You can
+kill the incident, which kills both scopes, and by pid any process of
+the original that has left them. The kill only counts once
+both are empty and every process of the original is dead: until then
+the reply says so, STATE doesn't say `killed`, aegisd sends the kill
+again every 10 seconds, and you can ask for it again yourself.
 
 `systemctl show` on a `scope` or `attach` unit reports `Delegate=yes`.
 That's deliberate: systemd only lets processes join a running scope
