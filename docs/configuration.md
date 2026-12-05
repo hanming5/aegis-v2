@@ -180,7 +180,8 @@ can't be read, or after a debugger attached to it. See
 - `excluded_selinux_domains`: SELinux types, such as `"rpm_t"`. A process
   running in one is forgiven `tmp_exec` and `memfd_create`. `unconfined_t`
   is ignored even if listed, and listing it prints a warning: every root
-  shell runs in it.
+  shell runs in it. So is `aegis_box_t`, the box helper's unconfined
+  domain, which an unconfined user can enter.
 
 - `pinned`: Trust a binary that isn't in the RPM database. The key is its
   absolute path, the value its SHA-256 as exactly 64 hex characters. A
@@ -207,7 +208,7 @@ Lists in drop-ins add to the main file's lists. A pin for a path that's
 already pinned replaces the earlier pin, so a later file can re-pin a
 binary.
 
-Put your own rules in a file that sorts after the shipped one, such as
+Put your own rules in a file that sorts after the shipped ones, such as
 `50-site.toml`, so a package upgrade never touches them.
 
 ## The default allowlist
@@ -228,6 +229,14 @@ systemd and cockpit-tls are there because systemd 255 and later hands
 each unit's settings to `systemd-executor` in a memfd, and cockpit-tls
 creates memfds as it serves. Without them, pid 1 alone would score on
 every unit start.
+
+`allowlist.d/01-aegis-box.toml` comes with the package too, from
+v0.4.0. It puts the box helper, `/usr/libexec/aegis-v2/aegis-box`, on
+`memfd_callers` and pins it by the SHA-256 of the build in the same
+package: the helper starts each box from a sealed memfd copy of itself,
+and a name alone never forgives that. It isn't a config file, so every
+upgrade replaces it with the new build's hash. Don't edit it; to change
+it, re-pin the path in a later drop-in.
 
 ## `[quarantine]`
 
@@ -252,12 +261,18 @@ every unit start.
   `"refuse"` freezes it instead, exactly as v0.3 did. In a box, its
   writes go to a scratch layer and never reach your files. Only trees
   in the host's mount namespace are boxed; a sandboxed service, such as
-  most packaged daemons, is frozen as with `"refuse"`. The two keys are
+  most packaged daemons, is frozen as with `"refuse"`. So is a tree
+  with any process in a confined SELinux domain: only trees running in
+  `unconfined_t` or `unconfined_service_t` are boxed, because criu
+  restores a task's label before its credentials (see
+  [SELinux](selinux.md#the-box-helper-aegis_box_t)). The two keys are
   independent, so `"overlay"` with `"honeypot"` boxes the tree and
   points its network at the honeypot. It needs criu and
   `aegis-box@.service`; if either is missing, aegisd warns at start and
-  quarantines get v0.3 behaviour. Audit mode accepts it and does
-  nothing with it.
+  quarantines get v0.3 behaviour. It also needs `[incidents] dir` left
+  at its default: the helper and the SELinux policy know no other
+  directory, so aegisd refuses the config otherwise. Audit mode accepts
+  it and does nothing with it.
 
 - `auto_expire_seconds`: With `network = "honeypot"`, how long a
   quarantined tree is observed before it's frozen, counted from the
@@ -373,7 +388,10 @@ Enforce mode only: the limits a throttled tree runs under.
 
 - `dir`: Where incidents are written. The systemd unit only lets aegisd write
   under `/var/lib/aegis-v2`, and so does the SELinux policy, so keep it
-  there.
+  there. With `filesystem = "overlay"` it must be the default exactly,
+  since the box helper looks for its job there and nowhere else; aegisd
+  refuses any other value, naming both settings, and `aegisctl
+  preflight` fails its `box` line.
 
 ## `[telemetry]`
 

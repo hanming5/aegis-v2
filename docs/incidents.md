@@ -226,6 +226,9 @@ scope, `aegis-incident-<id>-b.scope`, and its writes land in a scratch
 image under `box/` in the incident's directory, never in your files. A
 helper, `aegis-box`, does the copying. aegisd decides, records every
 step here, and keeps the original frozen until the copy is ready.
+The box works only under the default incidents directory,
+`/var/lib/aegis-v2/incidents`: with `filesystem = "overlay"`, aegisd
+refuses a config that moves it.
 
 Before the helper is even started, the tree is held, moved, frozen and
 cut off, exactly as a drop-mode quarantine is, and the incident already
@@ -287,6 +290,15 @@ find this in `actions`:
   "error": "criu: No such file or directory (os error 2)"
 }
 ```
+
+The helper refuses a tree with any process in a confined SELinux
+domain, at `box_check`, before anything is dumped: criu restores a
+task's label before its credentials, and a confined domain can't then
+`setuid` back. Only trees running in `unconfined_t` or
+`unconfined_service_t` are boxed, and the error names the first other
+domain and its pid. Such a tree stays at the floor, as a v0.3 drop-mode
+quarantine does. The check runs whether SELinux is enforcing or
+permissive, and is skipped only when SELinux is disabled.
 
 The helper also checks for room on the incident filesystem: the dump,
 the image and 1 GiB to spare. Short of that, it's a failed `box_check`

@@ -125,6 +125,26 @@ impl BoxSettings {
             window: Duration::from_secs(c.quarantine.auto_expire_seconds),
         })
     }
+
+    /// `from_config` for a reload, with the store opened at `open_dir`.
+    /// A reload can't move the store, so while it's anywhere but the
+    /// default the helper would never find its job: the box stays off,
+    /// and `told` makes aegisd say so only once.
+    pub fn on_reload(c: &Config, open_dir: &Path, told: &mut bool) -> Option<Self> {
+        let settings = Self::from_config(c)?;
+        if open_dir == Path::new(aegis_proto::INCIDENTS) {
+            return Some(settings);
+        }
+        if !std::mem::replace(told, true) {
+            eprintln!(
+                "aegisd: filesystem = \"overlay\" takes a restart here: incidents are still in \
+                 {}, and a box works only with {}; boxes stay off until aegisd restarts",
+                open_dir.display(),
+                aegis_proto::INCIDENTS
+            );
+        }
+        None
+    }
 }
 
 /// What the enforcer needs from main for the box: the settings, which a
@@ -1141,7 +1161,7 @@ impl Enforcer {
         if r.ok && ended.is_none() {
             // The helper is done with -q; every other path unmarks it
             // only once its stop lands.
-            self.unmark(&q_unit(id));
+            self.unmark_q(id);
             let mut acts = self.dump_off(&m);
             acts.extend(stage_acts(&r, &b));
             return self.arm_and_cut(id, m.job, &r, acts);
@@ -1181,7 +1201,7 @@ impl Enforcer {
         let q = q_unit(id);
         match self.helper.stop(id) {
             Ok(()) => {
-                self.unmark(&q);
+                self.unmark_q(id);
                 Vec::new()
             }
             Err(e) => {
@@ -1193,6 +1213,15 @@ impl Enforcer {
                     Err(e.context("stopping the helper")),
                 )]
             }
+        }
+    }
+
+    /// The -q marker off once the helper is done with it, unless the
+    /// record of this incident couldn't be written: then it may lack that
+    /// criu was let run, and the marker is the only proof a restart finds.
+    fn unmark_q(&self, id: &str) {
+        if !self.unsaved.contains_key(id) {
+            self.unmark(&q_unit(id));
         }
     }
 
@@ -5283,6 +5312,71 @@ pub(crate) mod tests {
         let a = act_of(&f, "dumping");
         assert!(a.ok, "{a:?}");
         assert_eq!(a.detail.as_deref(), Some(DUMP_UNRECORDED));
+    }
+
+    /// Every write to the record fails from here, and its box directory
+    /// still works: a directory where incident.json was.
+    fn disk_full(f: &Fx) {
+        let d = f.e.store.dir_of(&IncidentId(f.id.clone())).unwrap();
+        let j = d.join("incident.json");
+        std::fs::remove_file(&j).unwrap();
+        std::fs::create_dir_all(j.join("full")).unwrap();
+    }
+
+    #[test]
+    fn a_reload_to_overlay_keeps_the_box_off_while_the_store_is_elsewhere() {
+        let mut c = Config::default();
+        c.quarantine.filesystem = crate::config::FilesystemMode::Overlay;
+        let mut told = false;
+        // The store aegisd opened at start is still where it was.
+        let elsewhere = Path::new("/srv/incidents");
+        assert!(BoxSettings::on_reload(&c, elsewhere, &mut told).is_none());
+        assert!(told, "said once that it takes a restart");
+        assert!(BoxSettings::on_reload(&c, elsewhere, &mut told).is_none());
+        // Opened at the default, the reload applies as ever.
+        let mut told = false;
+        let at = Path::new(aegis_proto::INCIDENTS);
+        assert!(BoxSettings::on_reload(&c, at, &mut told).is_some());
+        assert!(!told);
+        c.quarantine.filesystem = crate::config::FilesystemMode::Refuse;
+        assert!(BoxSettings::on_reload(&c, elsewhere, &mut told).is_none());
+        assert!(!told, "nothing to say without a box");
+    }
+
+    #[test]
+    fn a_q_marker_whose_proof_is_unsaved_outlives_the_start_up_stop() {
+        let mut f = bx("box-start-unsaved-q-kept");
+        quarantine(&mut f);
+        let m = f.dir.join("observing");
+        std::fs::create_dir_all(&m).unwrap();
+        std::fs::write(m.join(q_unit(&f.id)), "").unwrap();
+        disk_full(&f);
+        restart(&mut f);
+        assert!(f.e.unsaved.contains_key(&f.id), "the write failed");
+        assert!(
+            m.join(q_unit(&f.id)).exists(),
+            "the only proof criu may have run went with the stop"
+        );
+        f.e.close_observing();
+        assert!(m.join(q_unit(&f.id)).exists(), "close_observing took it");
+    }
+
+    #[test]
+    fn a_q_marker_whose_dump_is_unsaved_outlives_the_helper_stop() {
+        let mut f = bx("box-arm-unsaved-q-kept");
+        quarantine(&mut f);
+        disk_full(&f);
+        arm(&mut f);
+        let m = f.dir.join("observing").join(q_unit(&f.id));
+        assert!(m.exists(), "marked for the dump");
+        assert!(f.e.unsaved.contains_key(&f.id), "the write failed");
+        let mut r = BoxResult::failure(Stage::Dump, "criu: exit 1");
+        r.resumable = false;
+        answer(&mut f, &r);
+        assert!(
+            m.exists(),
+            "the only proof criu may have run went with the stop"
+        );
     }
 
     #[test]

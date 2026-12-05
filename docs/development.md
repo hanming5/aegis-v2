@@ -177,6 +177,24 @@ tmpfiles entries and the `freeze-quarantine` script sit beside it in
 honeypot's port labels in `aegis_honeypot_ports.cil`, because a `.te`
 module can't carry them.
 
+Then it checks what it built, and fails if any check does: the RPM
+ships the helper at `/usr/libexec/aegis-v2/aegis-box` mode 0755 and the
+three box units, presets and enables none of them, the helper's unit
+sets no sandboxing directive, and `01-aegis-box.toml` pins exactly the
+helper's path by the hash of the binary in the same RPM. For the policy
+it loads v0.3.0's module and then the new one into a throwaway store,
+and diffs `sesearch -A -s aegisd_t` between them: what's new must be
+exactly the list in `xtask/src/rpm.rs`, and `init_t` must be the only
+domain that enters `aegis_box_t`. It also diffs aegisd_t's attributes
+(`seinfo -x -t aegisd_t`), checks that no aegis type is permissive, and
+holds the domains with `transition` or `dyntransition` into
+`aegis_box_t` to the list in the same file. The check reads v0.3.0's
+policy by commit with `git show`, so it needs the full history.
+
+What it can't see is a type from another module joining an attribute
+`aegisd_t` already has rules on: that widens aegisd as surely as a new
+rule, and stays a review item for every policy change.
+
 Every crate compiled into the binaries ships its licence text in
 `/usr/share/licenses/aegis-v2/THIRD-PARTY-LICENSES`. cargo-about writes
 that file during the build, from `packaging/about.toml`. The spec's

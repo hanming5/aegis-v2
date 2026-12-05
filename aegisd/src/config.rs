@@ -190,7 +190,7 @@ pub struct Allowlist {
     #[serde(deserialize_with = "abs_paths")]
     pub excluded_parent_processes: Vec<PathBuf>,
     /// Confined domains whose processes skip the tmp exec and
-    /// memfd_create scores. unconfined_t is ignored here.
+    /// memfd_create scores. unconfined_t and aegis_box_t are ignored here.
     pub excluded_selinux_domains: Vec<String>,
     /// Verified executables allowed to call memfd_create and exec a memfd.
     #[serde(deserialize_with = "abs_paths")]
@@ -566,7 +566,7 @@ pub struct IncidentConfig {
 impl Default for IncidentConfig {
     fn default() -> Self {
         Self {
-            dir: "/var/lib/aegis-v2/incidents".into(),
+            dir: aegis_proto::INCIDENTS.into(),
         }
     }
 }
@@ -664,6 +664,13 @@ struct Spans {
     general: SpanGeneral,
     honeypot: SpanHoneypot,
     quarantine: SpanQuarantine,
+    incidents: SpanIncidents,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SpanIncidents {
+    dir: Option<Spanned<PathBuf>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -688,16 +695,31 @@ struct SpanGeneral {
     score_threshold_quarantine: Option<Spanned<u32>>,
 }
 
-fn unconfined_warning(path: &Path, a: &Allowlist) -> Option<Warning> {
-    a.excluded_selinux_domains
+/// SELinux types that are never an exclusion, listed or not, with why.
+/// Anyone at an unconfined login can be in either.
+pub const NEVER_EXCLUDED: &[(&str, &str)] = &[
+    (
+        "unconfined_t",
+        "every root shell and many services run in it",
+    ),
+    (
+        "aegis_box_t",
+        "it's the box helper's unconfined domain, which any unconfined login can enter",
+    ),
+];
+
+fn unconfined_warning(path: &Path, a: &Allowlist) -> Vec<Warning> {
+    NEVER_EXCLUDED
         .iter()
-        .any(|d| d == "unconfined_t")
-        .then(|| Warning {
+        .filter(|(t, _)| a.excluded_selinux_domains.iter().any(|d| d == t))
+        .map(|(t, why)| Warning {
             path: path.to_owned(),
-            message: "unconfined_t is in excluded_selinux_domains; every root shell and \
-                      many services run in it, so this lets an attacker skip scoring"
-                .into(),
+            message: format!(
+                "{t} is in excluded_selinux_domains; {why}, so this lets an attacker skip \
+                 scoring; it is ignored"
+            ),
         })
+        .collect()
 }
 
 /// Where enforce mode looks for what it needs, so tests can point
@@ -837,6 +859,30 @@ impl Config {
                     "overlay_max_size_mb must be at least {OVERLAY_MIN_MB} with \
                      filesystem = \"overlay\", got {}",
                     q.overlay_max_size_mb
+                ),
+            ));
+        }
+        // The helper looks for its job only under the default directory,
+        // and the policy labels only that one, so a box anywhere else
+        // would fail every time.
+        if q.filesystem == FilesystemMode::Overlay
+            && cfg.incidents.dir != Path::new(aegis_proto::INCIDENTS)
+        {
+            let at = spans
+                .incidents
+                .dir
+                .as_ref()
+                .map(|v| v.span().start)
+                .or(spans.quarantine.filesystem.as_ref().map(|v| v.span().start));
+            return Err(ConfigError::at(
+                main,
+                &src,
+                at,
+                format!(
+                    "filesystem = \"overlay\" needs [incidents] dir to be {}, the only \
+                     directory the box helper and its SELinux policy use; got {}",
+                    aegis_proto::INCIDENTS,
+                    cfg.incidents.dir.display()
                 ),
             ));
         }
@@ -1441,6 +1487,17 @@ mod tests {
     }
 
     #[test]
+    fn aegis_box_t_in_allowlist_warns() {
+        let t = Dir::new("box-domain");
+        let m =
+            t.main("[allowlist]\nexcluded_selinux_domains = [\"aegis_box_t\", \"unconfined_t\"]\n");
+        let (_, w) = Config::load_checked(&m, &t.dir()).unwrap();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w.iter().any(|w| w.message.contains("aegis_box_t")));
+        assert!(w.iter().any(|w| w.message.contains("unconfined_t")));
+    }
+
+    #[test]
     fn unconfined_t_in_allowlist_warns() {
         let t = Dir::new("unconfined");
         let m = t.main("[allowlist]\nexcluded_selinux_domains = [\"unconfined_t\"]\n");
@@ -1664,6 +1721,37 @@ mod tests {
     }
 
     #[test]
+    fn overlay_refuses_an_incidents_dir_the_helper_and_policy_dont_use() {
+        let t = Dir::new("box-incidents");
+        let e = load(
+            &t,
+            "[quarantine]\nfilesystem = \"overlay\"\n[incidents]\ndir = \"/srv/incidents\"\n",
+        )
+        .unwrap_err();
+        assert_eq!(e.line_col.unwrap().0, 4, "{e}");
+        for m in [
+            "filesystem = \"overlay\"",
+            "[incidents] dir",
+            "/var/lib/aegis-v2/incidents",
+        ] {
+            assert!(e.message.contains(m), "{m}: {e}");
+        }
+        // The default, spelled out or with a trailing slash, is fine, and
+        // so is any directory without a box.
+        for dir in [
+            "/var/lib/aegis-v2/incidents",
+            "/var/lib/aegis-v2/incidents/",
+        ] {
+            load(
+                &t,
+                &format!("[quarantine]\nfilesystem = \"overlay\"\n[incidents]\ndir = \"{dir}\"\n"),
+            )
+            .unwrap();
+        }
+        load(&t, "[incidents]\ndir = \"/srv/incidents\"\n").unwrap();
+    }
+
+    #[test]
     fn box_errors_carry_their_line() {
         let t = Dir::new("box-bad");
         for (body, line, msg) in [
@@ -1844,6 +1932,31 @@ mod tests {
                 "00-default.toml is missing allowlist.{key}"
             );
         }
+    }
+
+    #[test]
+    fn the_shipped_helper_pin_loads_and_forgives_only_the_helper_by_hash() {
+        // The package fills in the hash of the helper it ships.
+        let t = Dir::new("helper-pin");
+        let helper = PathBuf::from("/usr/libexec/aegis-v2/aegis-box");
+        t.dropin(
+            "00-default.toml",
+            include_str!("../../packaging/allowlist.d/00-default.toml"),
+        );
+        t.dropin(
+            "01-aegis-box.toml",
+            &include_str!("../../packaging/allowlist.d/01-aegis-box.toml.in")
+                .replace("@AEGIS_BOX_SHA256@", &"5a".repeat(32)),
+        );
+        let (c, w) = Config::load_checked(&t.main(""), &t.dir()).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(c.allowlist.pinned, [(helper.clone(), [0x5a; 32])]);
+        assert_eq!(c.allowlist.memfd_callers.last(), Some(&helper));
+        assert_eq!(c.allowlist.memfd_callers.len(), 8);
+        // Nothing else: no other list gains the helper.
+        assert!(!c.allowlist.excluded_parent_processes.contains(&helper));
+        assert!(!c.allowlist.ptrace_tracers.contains(&helper));
+        assert!(!c.allowlist.scan_binaries.contains(&helper));
     }
 
     #[test]

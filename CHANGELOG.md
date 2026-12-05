@@ -78,6 +78,32 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   for signals the root process fired itself, naming the rest.
   `aegisctl incidents discard <id>` deletes a dead box after saying
   how much of it was never merged.
+- The package ships the box: the helper at
+  `/usr/libexec/aegis-v2/aegis-box`, `aegis-box@.service`,
+  `aegis-honeypot-netns.service` and `aegis-honeypot-box.socket`, none
+  of them enabled, so the default config runs nothing new. The SELinux
+  module adds `aegis_box_t`, an unconfined domain that only systemd
+  enters, and lets `aegisd_t` start, stop and ask about the helper's
+  unit and nothing more of it. `allowlist.d/01-aegis-box.toml` forgives
+  the helper its memfds by the SHA-256 of the build in the same
+  package, never by name. Removing the package warns when a box image
+  is left behind, and never deletes it.
+- With `filesystem = "overlay"`, aegisd refuses a config that moves
+  `[incidents] dir` from its default, naming both settings, and
+  `aegisctl preflight` fails its `box` line: the helper and the SELinux
+  policy know only `/var/lib/aegis-v2/incidents`, so every box would
+  have failed. A reload that turns on `"overlay"` while the
+  incidents are still elsewhere leaves the box off and says it takes a
+  restart.
+- A box takes only trees running unconfined, in `unconfined_t` or
+  `unconfined_service_t`. The helper refuses any other at its first
+  check, before a dump, naming the domain and pid: criu restores a
+  task's SELinux label before its credentials, so a confined tree can't
+  be restored. The tree stays quarantined as in v0.3.
+- `aegis_box_t`, the box helper's unconfined domain, is never an
+  exclusion: like `unconfined_t`, it's ignored in
+  `excluded_selinux_domains`, and listing it prints a warning. Any
+  unconfined login can enter it.
 
 ### Security
 
@@ -92,6 +118,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- With the disk full, a box's record could lose that criu had been let
+  run on the tree, and stopping the helper then removed the marker that
+  said so too, the one thing a restart reads. aegisd now keeps that
+  marker until the record is written.
 - aegisd scored the criu restoring a tree into its box as an attack.
   The restore makes memfds and attaches to the copies it builds, which
   came to 65, so in enforce mode aegisd opened an incident on criu
