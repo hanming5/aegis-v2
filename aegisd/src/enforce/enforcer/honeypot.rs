@@ -186,7 +186,7 @@ pub fn pick_addr(open: &[Ipv4Addr]) -> Option<Ipv4Addr> {
 }
 
 /// The address the last `honeypot_open` recorded.
-fn open_addr(acts: &[ActionRecord]) -> Option<Ipv4Addr> {
+pub(super) fn open_addr(acts: &[ActionRecord]) -> Option<Ipv4Addr> {
     acts.iter()
         .rev()
         .find(|a| a.ok && a.kind == "honeypot_open")?
@@ -492,9 +492,11 @@ impl Enforcer {
         // At start the record alone says it was observed, and where.
         let (was, addr) = match self.observing.remove(id) {
             Some(o) => (true, Some(o.addr)),
+            // A box's address is the box's to close (`kill_armed`).
             None => {
                 let rec = self.actions(id);
-                (super::observing(&rec), open_addr(&rec))
+                let boxed = super::boxed::was_cut_over(&rec);
+                (super::observing(&rec) && !boxed, open_addr(&rec))
             }
         };
         if let (true, Some(a)) = (was, addr) {
@@ -609,6 +611,9 @@ impl Enforcer {
             .map(|(a, (id, _))| (*a, id.clone()))
             .collect();
         by_addr.extend(self.observing.iter().map(|(id, o)| (o.addr, id.clone())));
+        // A box running in honeypot mode files as an observation does.
+        let boxes = self.boxed.iter().filter(|(_, a)| a.opened.is_some());
+        by_addr.extend(boxes.filter_map(|(id, a)| Some((a.job.addr?, id.clone()))));
         let lim = spool::Limits {
             max_session_bytes: hp.max_session_bytes,
             // Ruled: twice the time cap and a minute.

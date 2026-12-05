@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime};
 use aegis_proto::boxed::{read_capped, read_job, read_result, BoxResult, Job, JobOp, Proc, Stage};
 use anyhow::{anyhow, Context, Result};
 
-use super::honeypot::{cgroup_dir, pick_addr};
+use super::honeypot::{cgroup_dir, open_addr, pick_addr};
 use super::{act, q_unit, state, tgids, EnforceJob, Enforcer, QUARANTINE_SLICE};
 use crate::config::{Config, FilesystemMode};
 use crate::enforce::systemd::{in_unit, Systemd};
@@ -1191,6 +1191,11 @@ impl Enforcer {
         let live = !matches!(self.sys.is_populated(QUARANTINE_SLICE, &b), Ok(false));
         let r = if live { Some(self.sys.kill(&b)) } else { None };
         let empty = self.wait_empty(&b);
+        // Closed once nothing in the box can talk: the kill landed, or it
+        // emptied (a kill fails on a scope that has just unloaded).
+        if r.as_ref().is_none_or(Result::is_ok) || empty {
+            acts.extend(self.honeypot_closed(id, "killed"));
+        }
         if let Some(r) = r {
             let mut a = act("box_close", Some(&b), vec![], r.map(|()| None));
             // An emptied scope is unloaded, so the kill can fail for want
@@ -1489,14 +1494,21 @@ impl Enforcer {
         // the copy is the process now, but it is never let run.
         match armed.stay.or_else(|| self.switched_off()) {
             Some(why) => {
-                let c = self.close_acts(id, &armed.job, why);
+                let c = self.close_acts(id, why);
                 armed.must_freeze = (!c[0].ok).then_some(why);
                 acts.extend(c);
             }
             None => {
                 let r = self.sys.cont(&b);
                 armed.opened = r.is_ok().then(Instant::now);
+                let open = r.is_ok();
                 acts.push(act("box_open", Some(&b), vec![], r.map(|()| None)));
+                // Step 12 in honeypot mode: its sessions file from now on.
+                if let Some(addr) = armed.job.addr.filter(|_| open) {
+                    let mut a = act("honeypot_open", None, vec![], Ok(None));
+                    a.detail = Some(addr.to_string());
+                    acts.push(a);
+                }
             }
         }
         self.boxed.insert(id.into(), armed);
@@ -1543,6 +1555,7 @@ impl Enforcer {
             let mut done = act("box_close", Some(&b), vec![], Ok(None));
             done.detail = Some("emptied".into());
             let mut acts = vec![done];
+            acts.extend(self.honeypot_closed(&id, "killed"));
             acts.extend(self.box_emptied(&id, &a.job, a.cgroup_id));
             self.finish(&id, acts, None);
         }
@@ -1648,14 +1661,19 @@ impl Enforcer {
             .or_else(|| self.draining.remove(id))?;
         let (q, b) = (q_unit(id), b_unit(id));
         let mut acts = Vec::new();
+        let mut killed = true;
         if !matches!(self.sys.is_populated(QUARANTINE_SLICE, &b), Ok(false)) {
             let r = self.sys.kill(&b);
+            killed = r.is_ok();
             let mut k = act("box_close", Some(&b), vec![], r.map(|()| None));
             k.detail = Some("killed".into());
             acts.push(k);
         }
-        if a.opened.is_some() {
-            acts.extend(self.honeypot_closed(id, &a.job, "killed"));
+        // A box the kill didn't reach may still talk: its address stays
+        // its own until a later kill lands or it empties (take_down, or
+        // retry_drains on a later tick).
+        if killed {
+            acts.extend(self.honeypot_closed(id, "killed"));
         }
         // An original outside -q (one that left it) is killed by pid.
         let alive = self.alive_originals(&a.job);
@@ -1700,11 +1718,16 @@ impl Enforcer {
     }
 
     /// The incident's honeypot address freed, as an observation's is when
-    /// it ends; nothing in drop mode.
-    fn honeypot_closed(&mut self, id: &str, job: &Job, why: &str) -> Vec<ActionRecord> {
-        let Some(addr) = job.addr else {
+    /// it ends: once, and only if the record has it open, so nothing in
+    /// drop mode or for a box that never opened.
+    fn honeypot_closed(&mut self, id: &str, why: &str) -> Vec<ActionRecord> {
+        let acts = self.actions(id);
+        let Some(addr) = super::observing(&acts).then(|| open_addr(&acts)).flatten() else {
             return Vec::new();
         };
+        if self.closed.get(&addr).is_some_and(|(i, _)| i == id) {
+            return Vec::new();
+        }
         self.closed.insert(addr, (id.into(), SystemTime::now()));
         let mut a = act("honeypot_close", None, vec![], Ok(None));
         a.detail = Some(why.into());
@@ -1714,7 +1737,7 @@ impl Enforcer {
     /// Ends a box's run: its scope frozen, a `box_close` saying why, its
     /// stop marker gone once it is frozen. It stays armed, its overlay
     /// intact; nothing in it is killed.
-    fn close_acts(&mut self, id: &str, job: &Job, why: &'static str) -> Vec<ActionRecord> {
+    fn close_acts(&mut self, id: &str, why: &'static str) -> Vec<ActionRecord> {
         let b = b_unit(id);
         let r = self.freeze_box(id);
         let frozen = r.is_ok();
@@ -1723,7 +1746,7 @@ impl Enforcer {
         let mut acts = vec![a];
         if frozen {
             self.unmark(&b);
-            acts.extend(self.honeypot_closed(id, job, why));
+            acts.extend(self.honeypot_closed(id, why));
         }
         acts
     }
@@ -1761,10 +1784,10 @@ impl Enforcer {
             })
             .collect();
         for (id, why) in due {
-            let Some(job) = self.boxed.get(&id).map(|a| a.job.clone()) else {
+            if !self.boxed.contains_key(&id) {
                 continue;
-            };
-            let acts = self.close_acts(&id, &job, why);
+            }
+            let acts = self.close_acts(&id, why);
             if acts[0].ok {
                 if let Some(a) = self.boxed.get_mut(&id) {
                     a.opened = None;
@@ -1841,6 +1864,7 @@ impl Enforcer {
                 let mut r = act("box_close", Some(&b_unit(&id)), vec![], Ok(None));
                 r.detail = Some(why.into());
                 acts.push(r);
+                acts.extend(self.honeypot_closed(&id, why));
             }
             if pending {
                 self.pending.insert(id.clone(), a);
@@ -2093,7 +2117,7 @@ impl Enforcer {
                         self.cut_over(&id, a, Vec::new());
                         continue;
                     } else if is_open(&prior) {
-                        let c = self.close_acts(&id, &a.job, RESTARTED);
+                        let c = self.close_acts(&id, RESTARTED);
                         if !c[0].ok {
                             a.must_freeze = Some(RESTARTED);
                         }
@@ -2278,6 +2302,10 @@ pub(crate) mod tests {
         /// when the copies get SIGCONT.
         migrations: Option<crate::pipeline::Migrations>,
         shared_at_start: Vec<bool>,
+        /// `systemctl kill` of the box fails.
+        fail_b_kill: bool,
+        /// ... after its last process has gone.
+        b_gone_on_kill: bool,
     }
     impl Default for World {
         fn default() -> Self {
@@ -2317,6 +2345,8 @@ pub(crate) mod tests {
                 b_cont: false,
                 fail_b_freeze: false,
                 b_mem: 0,
+                fail_b_kill: false,
+                b_gone_on_kill: false,
             }
         }
     }
@@ -2440,6 +2470,12 @@ pub(crate) mod tests {
                 Kill::Slow => {}
                 Kill::Errs => bail!("systemctl kill: exit Some(1): Access denied"),
             },
+            ["kill", "--signal=SIGKILL", u] if u == b && w.fail_b_kill => {
+                if w.b_gone_on_kill {
+                    set(|w| w.b_pop = false);
+                }
+                bail!("systemctl kill: exit Some(1): Access denied")
+            }
             ["kill", "--signal=SIGKILL", u] if u == b && !w.b_kill_slow => set(|w| w.b_pop = false),
             ["kill", "--signal=SIGCONT", u] if u == b && w.fail_cont => {
                 bail!("systemctl kill: exit Some(1): Access denied")
@@ -5236,5 +5272,194 @@ pub(crate) mod tests {
         std::fs::write(m.join(&q), "").unwrap();
         f.e.close_observing();
         assert!(!m.join(&q).exists());
+    }
+
+    /// How many of `kind` the incident records.
+    fn count(f: &Fx, kind: &str) -> usize {
+        f.kinds().iter().filter(|k| k.0 == kind).count()
+    }
+
+    #[test]
+    fn a_boxed_tree_in_honeypot_mode_opens_and_closes_its_address() {
+        // Opened at step 12, with the address, once the box runs.
+        let mut f = bx_hp("box-hp-open");
+        migrate(&mut f);
+        let addr = job(&f).addr.unwrap();
+        let o = act_of(&f, "honeypot_open");
+        assert!(o.ok);
+        assert_eq!(o.detail, Some(addr.to_string()));
+        let n = names(&f);
+        let at = |k: &str| n.iter().position(|x| x == k).unwrap();
+        assert!(at("box_open") < at("honeypot_open"), "{n:?}");
+        assert_eq!(summary(&f).as_deref(), Some("boxed"));
+        assert_ne!(f.e.plan("AEG-next").unwrap().1, addr);
+        // Closed at expiry, once; then in its grace, as v0.3's are.
+        f.e.boxing.lock().unwrap().as_mut().unwrap().window = Duration::ZERO;
+        f.e.run(EnforceJob::Reassert);
+        let c = act_of(&f, "honeypot_close");
+        assert_eq!((c.ok, c.detail.as_deref()), (true, Some("window ended")));
+        assert_eq!(f.e.closed[&addr].0, f.id);
+        assert_ne!(f.e.plan("AEG-next").unwrap().1, addr);
+        // A kill after that closes nothing again.
+        let id = f.id.clone();
+        run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply }).unwrap();
+        assert_eq!(count(&f, "honeypot_close"), 1);
+        // Past the grace, the address is anyone's.
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(361);
+        f.e.closed.get_mut(&addr).unwrap().1 = long_ago;
+        f.e.run(EnforceJob::Reassert);
+        assert_eq!(f.e.plan("AEG-next").unwrap().1, addr);
+
+        // Closed at kill, once, while it runs.
+        let mut f = bx_hp("box-hp-kill");
+        migrate(&mut f);
+        let addr = job(&f).addr.unwrap();
+        let id = f.id.clone();
+        run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply }).unwrap();
+        let c = act_of(&f, "honeypot_close");
+        assert_eq!((c.ok, c.detail.as_deref()), (true, Some("killed")));
+        assert_eq!(count(&f, "honeypot_close"), 1);
+        assert_eq!(f.e.closed[&addr].0, f.id);
+
+        // A box that never ran never opened its address.
+        let mut f = bx_hp("box-hp-never-open");
+        quarantine(&mut f);
+        arm(&mut f);
+        answer(&mut f, &BoxResult::failure(Stage::Verify, "no"));
+        assert_eq!(
+            (count(&f, "honeypot_open"), count(&f, "honeypot_close")),
+            (0, 0)
+        );
+
+        // Drop mode records neither.
+        let mut f = opened("box-drop-no-hp");
+        let id = f.id.clone();
+        run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply }).unwrap();
+        assert_eq!(
+            (count(&f, "honeypot_open"), count(&f, "honeypot_close")),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn a_running_boxs_sessions_file_into_its_incident() {
+        let mut f = bx_hp("box-hp-filing");
+        let sp = f.dir.join("spool");
+        std::fs::create_dir(&sp).unwrap();
+        crate::spool::tests::own(&sp);
+        f.e.spool = Some(sp.clone());
+        migrate(&mut f);
+        let addr = job(&f).addr.unwrap().to_string();
+        let id = crate::spool::tests::ID;
+        let s = crate::spool::tests::fake(&sp, &addr, id, &[]);
+        f.e.run(EnforceJob::Reassert);
+        assert!(!s.exists());
+        let home = f.dir.join(&f.id).join("honeypot").join(id);
+        assert!(home.join("session.json").exists());
+        assert_eq!(f.e.filing.filed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn box_addresses_and_observed_addresses_never_collide() {
+        use super::super::honeypot::Observed;
+        let mut f = bx_hp("box-hp-collide");
+        let first = Ipv4Addr::new(127, 77, 0, 1);
+        f.e.observing.insert(
+            "AEG-observed".into(),
+            Observed {
+                addr: first,
+                cgroup_id: 1,
+                opened: Instant::now(),
+                tcp: 2580,
+                dns: 2553,
+            },
+        );
+        migrate(&mut f);
+        let boxed = job(&f).addr.unwrap();
+        assert_ne!(boxed, first);
+        let next = f.e.plan("AEG-new").unwrap().1;
+        assert!(next != first && next != boxed, "{next}");
+    }
+
+    #[test]
+    fn a_missing_aegis_hp_namespace_fails_the_build_stage() {
+        let mut f = bx_hp("box-hp-no-netns");
+        quarantine(&mut f);
+        let addr = job(&f).addr.unwrap();
+        take();
+        let why = "the aegis-hp network namespace is missing (/run/netns/aegis-hp): \
+                   enable aegis-honeypot-netns.service";
+        let r = BoxResult {
+            resumable: true,
+            ms: passed(&["check"]),
+            ..BoxResult::failure(Stage::Build, why)
+        };
+        answer(&mut f, &r);
+        assert_eq!(names(&f).last().map(String::as_str), Some("!box_build"));
+        assert!(f.log().contains("aegis-honeypot-netns.service"));
+        at_the_floor(&f);
+        assert_eq!(count(&f, "honeypot_open"), 0);
+        assert!(!f.e.box_addrs().contains(&addr));
+    }
+
+    #[test]
+    fn a_box_whose_kill_failed_keeps_its_address_open() {
+        let mut f = bx_hp("box-hp-kill-fails");
+        migrate(&mut f);
+        let addr = job(&f).addr.unwrap();
+        set(|w| w.fail_b_kill = true);
+        let id = f.id.clone();
+        let _ = run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply });
+        assert_eq!(count(&f, "honeypot_close"), 0, "{:?}", names(&f));
+        assert!(!f.e.closed.contains_key(&addr));
+        // Once a later kill lands and the box empties, it closes, once:
+        // a tick to kill it again, the next to find it empty.
+        set(|w| w.fail_b_kill = false);
+        f.e.run(EnforceJob::Reassert);
+        f.e.run(EnforceJob::Reassert);
+        let c = act_of(&f, "honeypot_close");
+        assert_eq!((c.ok, c.detail.as_deref()), (true, Some("killed")));
+        assert_eq!(count(&f, "honeypot_close"), 1);
+        assert_eq!(f.e.closed[&addr].0, f.id);
+    }
+
+    #[test]
+    fn a_box_that_empties_as_its_kill_fails_closes_its_address() {
+        let mut f = bx_hp("box-hp-takedown-empties");
+        migrate(&mut f);
+        let addr = job(&f).addr.unwrap();
+        // The last process goes, then the kill fails on the unloaded unit.
+        set(|w| {
+            w.fail_b_kill = true;
+            w.b_gone_on_kill = true;
+        });
+        let id = f.id.clone();
+        let j = job(&f);
+        let acts = f.e.take_down(&id, &j, None, false);
+        let close = acts.iter().find(|a| a.kind == "honeypot_close");
+        assert_eq!(close.and_then(|a| a.detail.as_deref()), Some("killed"));
+        assert_eq!(f.e.closed[&addr].0, id);
+        // A kill that fails with the box still full closes nothing.
+        let mut f = bx_hp("box-hp-takedown-full");
+        migrate(&mut f);
+        set(|w| w.fail_b_kill = true);
+        let id = f.id.clone();
+        let j = job(&f);
+        let acts = f.e.take_down(&id, &j, None, false);
+        assert!(!acts.iter().any(|a| a.kind == "honeypot_close"));
+        // It empties on a later tick: closed then, once.
+        f.e.finish(&id, acts, None);
+        assert!(f.e.draining.contains_key(&id));
+        set(|w| {
+            w.fail_b_kill = false;
+            w.b_pop = false;
+        });
+        f.e.run(EnforceJob::Reassert);
+        assert!(f.e.draining.is_empty());
+        let n = f.kinds().iter().filter(|k| k.0 == "honeypot_close").count();
+        assert_eq!(n, 1);
+        f.e.run(EnforceJob::Reassert);
+        let n = f.kinds().iter().filter(|k| k.0 == "honeypot_close").count();
+        assert_eq!(n, 1, "once");
     }
 }

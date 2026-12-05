@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Off until you turn it on, with aegis-honeypot-box.socket:
+#   systemctl enable --now aegis-honeypot-netns.service aegis-honeypot-box.socket
+#
+# The network namespace boxes reach the honeypot through, with
+# filesystem = "overlay" and network = "honeypot". It has a loopback and
+# nothing else: each box adds a veth of its own and an nft table that
+# sends its traffic to the honeypot and drops the rest. Forwarding is
+# off here whatever the host's is, and strict reverse-path filtering
+# on, so one box never reaches another and nothing in it leads
+# anywhere. With every rule gone, a box reaches nothing that answers or
+# files what it sends: the honeypot's box sockets still take a TCP
+# handshake, then close anything those rules didn't rewrite, unrecorded.
+[Unit]
+Description=Aegis v2 network namespace for boxes to reach the honeypot
+Documentation=https://github.com/jamesconwaydev/aegis-v2
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/ip netns add aegis-hp
+ExecStart=/usr/sbin/ip -n aegis-hp link set lo up
+ExecStart=/usr/sbin/ip netns exec aegis-hp sysctl -qw net.ipv4.ip_forward=0 net.ipv6.conf.all.forwarding=0 net.ipv4.conf.all.rp_filter=1
+ExecStop=/usr/sbin/ip netns delete aegis-hp
+
+[Install]
+WantedBy=multi-user.target
