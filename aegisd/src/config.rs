@@ -1359,6 +1359,37 @@ mod tests {
     }
 
     #[test]
+    fn aegisctl_merge_allow_rules_load_as_a_drop_in() {
+        use aegisctl::merge::{add_rule, allow_rule};
+        let t = Dir::new("allow-rule");
+        let h = |c: char| c.to_string().repeat(64);
+        // Each root fired these itself, so each is on its lists.
+        let fired = |exe: &str, sigs: &[&str]| {
+            let ev: Vec<_> = sigs
+                .iter()
+                .map(|s| serde_json::json!({"signal": s}))
+                .collect();
+            let inc = serde_json::json!({"root": {"tgid": 7, "start_time_ns": 1, "exe": exe},
+                "evidence": ev});
+            let tl = vec![serde_json::json!({"tgid": 7, "start_time_ns": 1, "evidence": ev})];
+            (inc, tl)
+        };
+        let (a, ta) = fired("/opt/a", &["memfd_exec", "egress_scan"]);
+        let (b, tb) = fired("/opt/b b", &["ptrace_system_daemon", "tmp_exec"]);
+        let mut f = add_rule("", &allow_rule(&a, &ta, &h('a'), Some(&h('a'))).unwrap().0).unwrap();
+        f = add_rule(&f, &allow_rule(&b, &tb, &h('b'), Some(&h('b'))).unwrap().0).unwrap();
+        // The file merge --allow owns.
+        t.dropin("10-aegisctl.toml", &f);
+        let c = load(&t, "").unwrap();
+        let a = PathBuf::from("/opt/a");
+        let b = PathBuf::from("/opt/b b");
+        assert_eq!(c.allowlist.memfd_callers, std::slice::from_ref(&a));
+        assert_eq!(c.allowlist.scan_binaries, std::slice::from_ref(&a));
+        assert_eq!(c.allowlist.ptrace_tracers, std::slice::from_ref(&b));
+        assert_eq!(c.allowlist.pinned, [(a, [0xaa; 32]), (b, [0xbb; 32])]);
+    }
+
+    #[test]
     fn later_dropin_replaces_pin_for_same_path() {
         let t = Dir::new("pins");
         let h = |c: char| c.to_string().repeat(64);

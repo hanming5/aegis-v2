@@ -41,9 +41,9 @@ const DEFAULT_DIR: &str = "/var/lib/aegis-v2/incidents";
 /// Where the box scopes' cgroups are.
 const SLICE_CGROUP: &str = "/sys/fs/cgroup/aegis.slice/aegis-quarantine.slice";
 
-const DIR_FLAGS: libc::c_int =
+pub(crate) const DIR_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOATIME;
-const FILE_FLAGS: libc::c_int = libc::O_RDONLY
+pub(crate) const FILE_FLAGS: libc::c_int = libc::O_RDONLY
     | libc::O_NOFOLLOW
     | libc::O_NONBLOCK
     | libc::O_NOCTTY
@@ -100,7 +100,7 @@ pub fn state_in(slice: &Path, id: &str) -> &'static str {
     }
 }
 
-fn last_err() -> std::io::Error {
+pub(crate) fn last_err() -> std::io::Error {
     std::io::Error::last_os_error()
 }
 
@@ -110,7 +110,7 @@ fn cpath(p: &Path) -> Result<CString, String> {
 }
 
 /// `name` in `dir`, opened with `flags`.
-fn openat(dir: BorrowedFd, name: &CStr, flags: libc::c_int) -> std::io::Result<OwnedFd> {
+pub(crate) fn openat(dir: BorrowedFd, name: &CStr, flags: libc::c_int) -> std::io::Result<OwnedFd> {
     // SAFETY: a valid directory fd and a NUL-terminated name.
     let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
     if fd < 0 {
@@ -122,7 +122,7 @@ fn openat(dir: BorrowedFd, name: &CStr, flags: libc::c_int) -> std::io::Result<O
 
 /// A directory named by a path the caller trusts (the config's, `/`),
 /// itself not a link.
-fn open_path_dir(p: &Path) -> Result<OwnedFd, String> {
+pub(crate) fn open_path_dir(p: &Path) -> Result<OwnedFd, String> {
     let c = cpath(p)?;
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: a NUL-terminated path.
@@ -134,7 +134,7 @@ fn open_path_dir(p: &Path) -> Result<OwnedFd, String> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn fstat(fd: BorrowedFd) -> std::io::Result<libc::stat> {
+pub(crate) fn fstat(fd: BorrowedFd) -> std::io::Result<libc::stat> {
     // SAFETY: st is plain old data, filled by fstat.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: a valid fd and an out-pointer we own.
@@ -145,7 +145,7 @@ fn fstat(fd: BorrowedFd) -> std::io::Result<libc::stat> {
 }
 
 /// `name` in `dir`, not followed, not automounted.
-fn lstatat(dir: BorrowedFd, name: &CStr) -> std::io::Result<libc::stat> {
+pub(crate) fn lstatat(dir: BorrowedFd, name: &CStr) -> std::io::Result<libc::stat> {
     // SAFETY: st is plain old data, filled by fstatat.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let flags = libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT;
@@ -188,7 +188,7 @@ fn xattr(fd: BorrowedFd, key: &CStr) -> Option<Vec<u8>> {
 /// Where a symlink points, read without following it. The kernel may
 /// update the link's atime (relatime), the one write a diff of a live
 /// box can cause; the image of a dead box is mounted read-only.
-fn readlink(dir: BorrowedFd, name: &CStr) -> Option<Vec<u8>> {
+pub(crate) fn readlink(dir: BorrowedFd, name: &CStr) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; 4097];
     // SAFETY: a valid fd, a NUL-terminated name, a buffer of buf.len().
     let n = unsafe {
@@ -206,7 +206,7 @@ fn readlink(dir: BorrowedFd, name: &CStr) -> Option<Vec<u8>> {
 }
 
 /// The names in `dir`, sorted, at most `max` of them.
-fn names(dir: BorrowedFd, max: usize) -> std::io::Result<Vec<Vec<u8>>> {
+pub(crate) fn names(dir: BorrowedFd, max: usize) -> std::io::Result<Vec<Vec<u8>>> {
     // A fresh open, so the listing has its own offset.
     let fd = openat(dir, c".", DIR_FLAGS)?.into_raw_fd();
     // SAFETY: fd is ours; fdopendir takes it over on success.
@@ -248,7 +248,7 @@ fn names(dir: BorrowedFd, max: usize) -> std::io::Result<Vec<Vec<u8>>> {
 
 /// The box's image, open at its root (the directory holding `u/`).
 pub struct Upper {
-    root: OwnedFd,
+    pub(crate) root: OwnedFd,
     /// Mounted without replaying a log left dirty (the image wasn't
     /// unmounted cleanly): the newest changes may be missing.
     pub stale: bool,
@@ -286,7 +286,7 @@ impl Upper {
 /// read-only, `nosuid,nodev,noexec`, in a private mount namespace of
 /// this process. Leaves this process in that namespace.
 pub fn open(box_dir: &Path) -> Result<Upper, String> {
-    open_at(open_path_dir(box_dir)?.as_fd())
+    open_at(open_path_dir(box_dir)?.as_fd(), true)
 }
 
 /// Why `upper.img` with this `st` isn't to be mounted, if it isn't.
@@ -300,6 +300,22 @@ fn check_image(st: &libc::stat) -> Result<(), String> {
     Ok(())
 }
 
+/// `box/upper` in the box directory `b`, if the image is mounted there:
+/// it is on another device than `box/`.
+pub fn mounted_upper(b: BorrowedFd) -> Result<Option<OwnedFd>, String> {
+    let bdev = fstat(b).map_err(|e| format!("box/: {e}"))?.st_dev;
+    match openat(b, c"upper", DIR_FLAGS) {
+        Ok(u) => {
+            let dev = fstat(u.as_fd())
+                .map_err(|e| format!("box/upper: {e}"))?
+                .st_dev;
+            Ok((dev != bdev).then_some(u))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("box/upper: {e}")),
+    }
+}
+
 /// Whether a failed first mount is the dirty log, and only that, so the
 /// image may be read with `norecovery`.
 fn dirty_log(errno: i32) -> bool {
@@ -307,24 +323,16 @@ fn dirty_log(errno: i32) -> bool {
 }
 
 /// `open`, for the box directory open at `b`.
-fn open_at(b: BorrowedFd) -> Result<Upper, String> {
-    let bdev = fstat(b).map_err(|e| format!("box/: {e}"))?.st_dev;
-    match openat(b, c"upper", DIR_FLAGS) {
-        Ok(u) => {
-            let dev = fstat(u.as_fd())
-                .map_err(|e| format!("box/upper: {e}"))?
-                .st_dev;
-            // Another device than box/'s: the image is mounted there.
-            if dev != bdev {
-                return Ok(Upper {
-                    root: u,
-                    stale: false,
-                    _keep: Vec::new(),
-                });
-            }
+fn open_at(b: BorrowedFd, live: bool) -> Result<Upper, String> {
+    if let Some(u) = mounted_upper(b)? {
+        if !live {
+            return Err(STILL_MOUNTED.into());
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("box/upper: {e}")),
+        return Ok(Upper {
+            root: u,
+            stale: false,
+            _keep: Vec::new(),
+        });
     }
     let img = openat(b, c"upper.img", FILE_FLAGS & !libc::O_NOATIME)
         .map_err(|e| format!("box/upper.img: {e}"))?;
@@ -534,7 +542,7 @@ pub fn load(box_dir: &Path) -> Result<(Upper, Mounts, Seeded), String> {
 }
 
 /// `box_dir`, opened once for everything read from it.
-fn open_box(box_dir: &Path) -> Result<OwnedFd, String> {
+pub fn open_box(box_dir: &Path) -> Result<OwnedFd, String> {
     match open_path_dir(box_dir) {
         Ok(b) => Ok(b),
         Err(_) if !box_dir.exists() => Err("has no box".into()),
@@ -542,8 +550,26 @@ fn open_box(box_dir: &Path) -> Result<OwnedFd, String> {
     }
 }
 
+/// `load_at` for merge and discard, which must never read a box whose
+/// image is still mounted at `box/upper`: decided once, here, and
+/// refused.
+pub fn load_dead(b: BorrowedFd) -> Result<(Upper, Mounts, Seeded), String> {
+    if mounted_upper(b)?.is_some() {
+        return Err(STILL_MOUNTED.into());
+    }
+    load_with(b, false)
+}
+
+/// What `load_dead` says of a box whose image is still mounted.
+pub const STILL_MOUNTED: &str = "box/upper is still mounted";
+
 /// `load`, for the box directory open at `b`.
-fn load_at(b: BorrowedFd) -> Result<(Upper, Mounts, Seeded), String> {
+pub fn load_at(b: BorrowedFd) -> Result<(Upper, Mounts, Seeded), String> {
+    load_with(b, true)
+}
+
+/// `load_at`, reading a mounted `box/upper` only if `live` allows it.
+fn load_with(b: BorrowedFd, live: bool) -> Result<(Upper, Mounts, Seeded), String> {
     match lstatat(b, c"upper.img") {
         Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => return Err("has no box".into()),
@@ -554,7 +580,7 @@ fn load_at(b: BorrowedFd) -> Result<(Upper, Mounts, Seeded), String> {
         Err(e) if e.kind() == ErrorKind::NotFound => Seeded::default(),
         _ => read_capped(b, "seeded.json")?,
     };
-    Ok((open_at(b)?, mounts, seeded))
+    Ok((open_at(b, live)?, mounts, seeded))
 }
 
 /// How an upper entry differs from the host.
@@ -587,7 +613,7 @@ pub enum FileType {
     Unknown,
 }
 
-fn file_type(mode: libc::mode_t) -> FileType {
+pub(crate) fn file_type(mode: libc::mode_t) -> FileType {
     match mode & libc::S_IFMT {
         libc::S_IFREG => FileType::File,
         libc::S_IFDIR => FileType::Dir,
@@ -620,6 +646,33 @@ pub struct Change {
     pub setid: bool,
     /// A regular file with file capabilities.
     pub fcaps: bool,
+    /// Where it is in the image, from its root: `u/<n>/` and the path
+    /// within that upper. Built from names read there, so only ever
+    /// opened one component at a time.
+    #[serde(skip)]
+    pub src: Vec<u8>,
+    /// The box's entry as merge would copy it, for the plan's lines.
+    #[serde(skip)]
+    pub meta: Meta,
+}
+
+/// What a box's entry would bring to the host: owner, mode, whether it
+/// carries a POSIX ACL, its size and, for a link, its target.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Meta {
+    pub uid: u32,
+    pub gid: u32,
+    /// The permission bits, setuid, setgid and sticky included.
+    pub mode: u32,
+    pub size: u64,
+    pub acl: bool,
+    pub target: Option<Vec<u8>>,
+}
+
+/// Whether `fd` carries a POSIX ACL, access or default.
+fn has_acl(fd: BorrowedFd) -> bool {
+    xattr(fd, c"system.posix_acl_access").is_some()
+        || xattr(fd, c"system.posix_acl_default").is_some()
 }
 
 /// Something about the walk worth saying that isn't a change.
@@ -672,6 +725,10 @@ pub struct Walk {
     /// counted as modified without being read.
     pub compare_capped: bool,
     pub notes: Vec<Note>,
+    /// Host paths of entries left out as seeded: the box has them, so
+    /// merge never deletes them as missing from it.
+    #[serde(skip)]
+    pub hidden: BTreeSet<Vec<u8>>,
 }
 
 impl Walk {
@@ -697,7 +754,7 @@ fn opt_path_json<S: Serializer>(p: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::E
     }
 }
 
-fn join(base: &[u8], name: &[u8]) -> Vec<u8> {
+pub(crate) fn join(base: &[u8], name: &[u8]) -> Vec<u8> {
     let mut p = base.to_vec();
     if !p.ends_with(b"/") {
         p.push(b'/');
@@ -813,9 +870,15 @@ impl Walker {
     /// False once the walk has to stop.
     fn push(&mut self, c: Change) -> bool {
         if self.seeded.contains(&c.tree_path) {
+            if let Some(h) = c.host_path {
+                self.out.hidden.insert(h);
+            }
             return true;
         }
-        let n = rendered(&c.tree_path) + c.host_path.as_deref().map_or(0, rendered);
+        // A link's target is printed too, so it's charged as a path is.
+        let n = rendered(&c.tree_path)
+            + c.host_path.as_deref().map_or(0, rendered)
+            + c.meta.target.as_deref().map_or(0, rendered);
         if self.path_bytes + n > MAX_PATH_BYTES {
             self.out.cut(Cut::PathBytes);
             return false;
@@ -852,6 +915,7 @@ impl Walker {
         host: Option<&OwnedFd>,
         tree: &[u8],
         hp: Option<&[u8]>,
+        src: &[u8],
         depth: usize,
     ) -> bool {
         // Entries are counted as they're listed, so the names held at all
@@ -870,7 +934,7 @@ impl Walker {
         let n = list.len();
         self.held += n;
         self.peak_held = self.peak_held.max(self.held);
-        let go_on = self.entries(list, up, host, tree, hp, depth);
+        let go_on = self.entries(list, up, host, tree, hp, src, depth);
         self.held -= n;
         // A full listing only means "list no more": what it did list is
         // counted and bounded, so it is still visited and reported.
@@ -878,6 +942,7 @@ impl Walker {
     }
 
     /// `dir`'s work on the names it listed.
+    #[allow(clippy::too_many_arguments)]
     fn entries(
         &mut self,
         list: Vec<Vec<u8>>,
@@ -885,6 +950,7 @@ impl Walker {
         host: Option<&OwnedFd>,
         tree: &[u8],
         hp: Option<&[u8]>,
+        src: &[u8],
         depth: usize,
     ) -> bool {
         for name in list {
@@ -922,6 +988,17 @@ impl Walker {
                 device: matches!(ft, FileType::Char | FileType::Block) && !whiteout,
                 setid: ft == FileType::File && st.st_mode & (libc::S_ISUID | libc::S_ISGID) != 0,
                 fcaps: false,
+                src: join(src, &name),
+                meta: Meta {
+                    uid: st.st_uid,
+                    gid: st.st_gid,
+                    mode: st.st_mode & 0o7777,
+                    size: st.st_size as u64,
+                    acl: false,
+                    target: (ft == FileType::Symlink)
+                        .then(|| readlink(up.as_fd(), &cname))
+                        .flatten(),
+                },
             };
             if whiteout {
                 c.kind = Kind::Deleted;
@@ -938,6 +1015,7 @@ impl Walker {
                     continue;
                 };
                 let opaque = xattr(sub.as_fd(), c"trusted.overlay.opaque").as_deref() == Some(b"y");
+                c.meta.acl = has_acl(sub.as_fd());
                 let host_is_dir = hst.map(|h| file_type(h.st_mode) == FileType::Dir);
                 let kind = match host_is_dir {
                     // Nothing on the host: new, opaque or not.
@@ -953,6 +1031,7 @@ impl Walker {
                         differs.then_some(Kind::Meta)
                     }
                 };
+                let c_src = c.src.clone();
                 if let Some(k) = kind {
                     c.kind = k;
                     if !self.push(c) {
@@ -977,7 +1056,7 @@ impl Walker {
                     },
                     _ => None,
                 };
-                if !self.dir(&sub, hsub.as_ref(), &t, h.as_deref(), depth + 1) {
+                if !self.dir(&sub, hsub.as_ref(), &t, h.as_deref(), &c_src, depth + 1) {
                     return false;
                 }
                 continue;
@@ -1009,8 +1088,10 @@ impl Walker {
                 (_, None) => Kind::Added,
             };
             if ft == FileType::File {
-                c.fcaps = open_file(up.as_fd(), &cname)
-                    .is_some_and(|f| xattr(f.as_fd(), c"security.capability").is_some());
+                if let Some(f) = open_file(up.as_fd(), &cname) {
+                    c.fcaps = xattr(f.as_fd(), c"security.capability").is_some();
+                    c.meta.acl = has_acl(f.as_fd());
+                }
             }
             if !self.push(c) {
                 return false;
@@ -1130,7 +1211,8 @@ fn run(
             }
         };
         let hp = m.host_path.as_ref().map(|p| p.as_bytes());
-        if !w.dir(&dir, hdir.as_ref(), m.mount_point.as_bytes(), hp, 0) {
+        let src = format!("u/{}", m.n).into_bytes();
+        if !w.dir(&dir, hdir.as_ref(), m.mount_point.as_bytes(), hp, &src, 0) {
             break;
         }
     }
@@ -1265,28 +1347,29 @@ pub struct BoxView {
     pub image: Result<(u64, u64), String>,
     /// The changed paths, found without comparing any file's bytes.
     pub changes: Result<Walk, String>,
-    /// Lines in `box/merge.log`; none if there isn't one.
-    pub merge_log: Result<Option<u64>, String>,
+    /// What `box/merge.log` records; none if there isn't one.
+    pub merge_log: Result<Option<crate::merge::LogSummary>, String>,
 }
 
-/// Lines in `merge.log` in the box directory `b`, if it's there.
-fn merge_lines(b: BorrowedFd) -> Result<Option<u64>, String> {
+/// `merge.log` in the box directory `b`, if it's there: at most
+/// `MAX_LOG + 1` bytes of it, so a reader can tell it was cut.
+pub fn merge_log(b: BorrowedFd) -> Result<Option<Vec<u8>>, String> {
     let f = match openat(b, c"merge.log", FILE_FLAGS) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("box/merge.log: {e}")),
     };
-    let mut f = File::from(f);
-    let mut buf = vec![0u8; 64 << 10];
-    let mut n = 0u64;
-    loop {
-        match f.read(&mut buf) {
-            Ok(0) => return Ok(Some(n)),
-            Ok(k) => n += buf[..k].iter().filter(|&&b| b == b'\n').count() as u64,
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => return Err(format!("box/merge.log: {e}")),
-        }
-    }
+    let mut v = Vec::new();
+    File::from(f)
+        .take(crate::merge::MAX_LOG as u64 + 1)
+        .read_to_end(&mut v)
+        .map_err(|e| format!("box/merge.log: {e}"))?;
+    Ok(Some(v))
+}
+
+/// What `merge.log` in the box directory `b` adds up to, if it's there.
+fn merge_lines(b: BorrowedFd) -> Result<Option<crate::merge::LogSummary>, String> {
+    Ok(merge_log(b)?.map(|v| crate::merge::summarize(&v)))
 }
 
 /// The box of incident `id`, as `show` reports it to a caller whose
@@ -1458,6 +1541,56 @@ mod tests {
             p.display(),
             std::io::Error::last_os_error()
         );
+    }
+
+    #[test]
+    fn link_targets_count_against_the_path_budget() {
+        let f = Fx::new("long-targets");
+        let target = "a".repeat(4095);
+        for i in 0..3000 {
+            symlink(&target, f.up(&format!("l{i}"))).unwrap();
+        }
+        let w = f.walk();
+        assert!(w.cut_why.contains(&Cut::PathBytes), "{:?}", w.cut_why);
+        let kept: usize = w
+            .changes
+            .iter()
+            .map(|c| {
+                rendered(&c.tree_path)
+                    + c.host_path.as_deref().map_or(0, rendered)
+                    + c.meta.target.as_deref().map_or(0, rendered)
+            })
+            .sum();
+        assert!(kept <= MAX_PATH_BYTES, "{kept}");
+        assert!(w.changes.len() < 3000);
+    }
+
+    #[test]
+    fn a_dead_load_refuses_a_mounted_upper() {
+        let f = Fx::new("dead-load");
+        let b = f.base.join("box");
+        fs::create_dir_all(b.join("upper")).unwrap();
+        fs::write(b.join("upper.img"), "").unwrap();
+        let t = CString::new(b.join("upper").as_os_str().as_bytes()).unwrap();
+        // SAFETY: NUL-terminated strings; no data.
+        let r = unsafe {
+            libc::mount(
+                c"tmpfs".as_ptr(),
+                t.as_ptr(),
+                c"tmpfs".as_ptr(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if r != 0 {
+            eprintln!("skipped: mounting needs CAP_SYS_ADMIN");
+            return;
+        }
+        let d = open_path_dir(&b).unwrap();
+        let e = load_dead(d.as_fd()).err();
+        // SAFETY: a NUL-terminated path.
+        unsafe { libc::umount2(t.as_ptr(), libc::MNT_DETACH) };
+        assert_eq!(e.as_deref(), Some(STILL_MOUNTED));
     }
 
     #[test]
