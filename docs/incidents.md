@@ -258,11 +258,13 @@ then "off"), `box_build`, `box_dump`, `box_restore`, `box_verify`,
 `box_arm`, `nft_remove`, `unhold`, `box_cutover` and `box_open`, and
 in honeypot mode a `honeypot_open` with the box's address. STATE says
 `boxed`. The box's first process joins `process_tree` as
-`aegis-box`, with `verification` `box init`, so whatever starts in the
-box belongs to the incident. `box_arm` also puts the `[throttle]` CPU
-quota on the box. The dump under `box/criu/` holds the tree's whole
-memory, secrets included, so it's deleted once the original has gone,
-unless `[box] keep_images = true`.
+`aegis-box`, with `verification` `box init`, and whatever runs in the
+box's `-b` scope belongs to the incident: what it does is scored, and
+lands on the incident's timeline, as the original's would have.
+`box_arm` also puts the `[throttle]` CPU quota on the box. The dump
+under `box/criu/` holds the tree's whole memory, secrets included, so
+it's deleted once the original has gone, unless `[box] keep_images =
+true`.
 
 A tree that isn't tried gets what v0.3.0 would have done with your
 `network` setting, and a failed `box` entry says why: `[box]
@@ -299,6 +301,12 @@ task's label before its credentials, and a confined domain can't then
 domain and its pid. Such a tree stays at the floor, as a v0.3 drop-mode
 quarantine does. The check runs whether SELinux is enforcing or
 permissive, and is skipped only when SELinux is disabled.
+
+It refuses a tree with any process running from a memfd at
+`box_check` too, such as one that copied itself into memory and ran
+that. criu dumps a memfd a process holds open, but has nothing to
+restore an executable from when the memfd is only that, and the
+restore would fail after the whole dump. The error names the pid.
 
 The helper also checks for room on the incident filesystem: the dump,
 the image and 1 GiB to spare. Short of that, it's a failed `box_check`
@@ -456,9 +464,11 @@ gets a failed `box` saying aegisd restarted, with `detail`
 is an ordinary quarantined incident: kill reaches it as it would have
 before.
 
-After a reboot the box is gone and the image isn't. Kill of an incident
-from an earlier boot records it as ended and still asks the helper to
-tidy up, which finds nothing to do.
+After a reboot the box is gone and the image isn't. At start aegisd
+records a `box_close` with `detail` "host rebooted" for each box that
+was running when the host went down, so its record doesn't end at
+`box_open`. Kill of an incident from an earlier boot records it as
+ended and still asks the helper to tidy up, which finds nothing to do.
 
 `systemctl show` on a `scope` or `attach` unit reports `Delegate=yes`.
 That's deliberate: systemd only lets processes join a running scope

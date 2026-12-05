@@ -118,6 +118,27 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `aegis-honeypot-netns.service` failed to start on a stock Rocky 10
+  host, so a box couldn't reach the honeypot at all: `ip netns exec` and
+  `ip -n` mount a fresh sysfs over `/sys`, which SELinux refuses there.
+  It now brings up the namespace's loopback and sets its sysctls through
+  `nsenter`, which mounts nothing.
+- What a boxed tree did never reached its incident. aegisd linked a
+  process to its incident through its parents, and a copy's parent is
+  the criu that restored it, which exits; so a copy that scanned or
+  dropped a payload in its box opened nothing and showed on no
+  timeline. aegisd now knows each box by its `-b` scope's cgroup, and
+  every decision for a process in it lands in the incident the box was
+  made for. It's recorded and nothing more: the box already contains
+  it, so it is never given a scope of its own. Processes outside a box
+  are grouped exactly as before.
+- A tree running from a memfd was dumped whole before criu's restore
+  failed on it, with "No entry for reg-file-ID". The helper now refuses
+  such a tree at its first check, naming the pid, and it stays
+  quarantined as in v0.3.
+- A box running when the host went down kept `box_open` as the last
+  word on it. aegisd now records a `box_close` with `detail` "host
+  rebooted" at its next start.
 - With the disk full, a box's record could lose that criu had been let
   run on the tree, and stopping the helper then removed the marker that
   said so too, the one thing a restart reads. aegisd now keeps that

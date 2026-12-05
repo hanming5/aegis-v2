@@ -57,8 +57,9 @@ use crate::verify::{Verification, RPM_TIMEOUT};
 pub type ExeKey = (PathBuf, (u64, u64));
 
 /// A decision and the tree to record it against, sent to the writer.
-/// The id is the one the loop assigned when it opened the incident.
-pub type RecordJob = (Decision, Vec<ProcInfo>, Mode, String);
+/// The id is the one the loop assigned when it opened the incident; the
+/// flag says the process runs in that incident's box.
+pub type RecordJob = (Decision, Vec<ProcInfo>, Mode, String, bool);
 
 /// How long a signal waits for its verdict before it scores Unverified.
 /// A verification is at worst two rpm calls at their timeout plus a
@@ -174,6 +175,11 @@ pub type Dumpers = Arc<std::sync::Mutex<HashMap<u32, u64>>>;
 /// of their helper unit and box scope as the enforcer learns them.
 pub type Migrations = Arc<std::sync::Mutex<HashMap<String, BoxCgroups>>>;
 
+/// Each box the enforcer arms: its `-b` scope's kernel cgroup id and
+/// its incident. Whatever runs in that cgroup belongs to the incident,
+/// whoever its parents: the copies' parent, the restore's criu, exits.
+pub type Joined = Arc<std::sync::Mutex<Vec<(u64, String)>>>;
+
 /// A migration's kernel cgroup ids, None until read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BoxCgroups {
@@ -261,6 +267,10 @@ pub struct Pipeline {
     /// same grouping rule the store applies, kept here so the incident
     /// score can be computed without waiting on the writer thread.
     groups: HashMap<ProcKey, String>,
+    /// Shared with the enforcer: boxes it armed, not yet in `boxes`.
+    pub joined: Joined,
+    /// Each armed box's cgroup id, with its incident.
+    boxes: HashMap<u64, String>,
     /// Exited processes whose deferred signals are still waiting. Their
     /// scorer and group state is kept until those are scored.
     exited: Vec<ProcKey>,
@@ -319,6 +329,8 @@ impl Pipeline {
             // before a restart keeps its members. After this the store is
             // never asked: its lock must stay off the event loop's path.
             groups,
+            joined: Joined::default(),
+            boxes: HashMap::new(),
             exited: Vec::new(),
             writer_gone_logged: false,
             to_verify: Vec::new(),
@@ -902,9 +914,19 @@ impl Pipeline {
         // ancestor's. An incident is opened only by a process that reaches
         // Throttle on its own score (inherited kinds included); a tree in
         // which no single process does opens none.
-        let group = std::iter::once(subject)
-            .chain(ancestors)
-            .find_map(|p| self.groups.get(&p.key).cloned());
+        let joined = std::mem::take(&mut *self.joined.lock().unwrap_or_else(|e| e.into_inner()));
+        self.boxes.extend(joined);
+        // Its own, then its box's, then its nearest ancestor's.
+        let group = self
+            .groups
+            .get(&subject.key)
+            .or_else(|| self.boxes.get(&subject.cgroup_id))
+            .cloned()
+            .or_else(|| {
+                ancestors
+                    .iter()
+                    .find_map(|p| self.groups.get(&p.key).cloned())
+            });
         if group.is_none() && verdict(d.tier).is_none() {
             self.debug_log(subject, &d);
             return;
@@ -939,13 +961,17 @@ impl Pipeline {
             .chain(ancestors.iter().cloned())
             .filter(|p| !matches!(p.key.tgid, 1 | 2))
             .collect();
+        let in_box = self.boxes.get(&subject.cgroup_id) == Some(&g);
         // Dropped (writer queue full): nothing counts as said, so the
         // next decision tries again, telemetry included.
-        if !self.record(&d, tree, &g) {
+        if !self.record(&d, tree, &g, in_box) {
             return;
         }
         self.said(&g, subject.key, &d, ts_ns);
-        if self.mode == Mode::Enforce {
+        // A box is its own containment: what runs in it is never moved
+        // to a new scope, and by the time a job ran it may have exited,
+        // with nothing left in /proc to say it was boxed.
+        if self.mode == Mode::Enforce && !in_box {
             self.enforce(&g, subject.key, d.tier);
         }
         let incident = g;
@@ -1139,9 +1165,9 @@ impl Pipeline {
     }
 
     /// Sends the decision to be recorded; false if it was dropped.
-    fn record(&mut self, d: &Decision, tree: Vec<ProcInfo>, id: &str) -> bool {
+    fn record(&mut self, d: &Decision, tree: Vec<ProcInfo>, id: &str, in_box: bool) -> bool {
         match &self.incidents.tx {
-            Some(tx) => match tx.try_send((d.clone(), tree, self.mode, id.to_string())) {
+            Some(tx) => match tx.try_send((d.clone(), tree, self.mode, id.to_string(), in_box)) {
                 Ok(()) => true,
                 Err(TrySendError::Full(_)) => {
                     self.incident_dropped += 1;
@@ -1162,7 +1188,7 @@ impl Pipeline {
             None => match self
                 .incidents
                 .store
-                .record_as(d, &tree, self.mode, Some(id))
+                .record_as(d, &tree, self.mode, Some(id), in_box)
             {
                 Ok(_) => true,
                 Err(e) => {
@@ -2219,6 +2245,65 @@ mod tests {
     }
 
     #[test]
+    fn what_runs_in_a_box_scores_into_its_incident() {
+        let (mut p, _d) = pipeline("joined");
+        p.handle(&exec(60, "/tmp/x", 0));
+        p.handle(&ev(EventKind::MemfdCreate, 60));
+        p.handle(&exec(60, "/memfd:x (deleted)", EXEC_MEMFD | EXEC_FROM_TMP));
+        let g = p.groups[&key(60)].clone();
+        // A copy in the box's cgroup, its parent (the restore's criu)
+        // gone, whose own score alone would open nothing.
+        let mut e = exec(70, "/usr/sbin/criu", 0);
+        e.cgroup_id = 777;
+        p.handle(&e);
+        p.handle(&fork(70, 71));
+        p.handle(&ev(EventKind::Exit, 70));
+        p.joined.lock().unwrap().push((777, g.clone()));
+        p.handle(&ev(EventKind::MemfdCreate, 71));
+        assert_eq!(p.groups.get(&key(71)), Some(&g));
+        assert!(p.joined.lock().unwrap().is_empty());
+        // Filed into that incident, not a new one.
+        assert_eq!(p.store().list().len(), 1);
+        let id = crate::incident::IncidentId(g);
+        let tl = p.store().timeline(&id).unwrap();
+        assert!(tl.iter().any(|l| l["tgid"] == 71), "{tl:?}");
+        // Another cgroup is no member.
+        p.handle(&exec(80, "/usr/sbin/other", 0));
+        p.handle(&ev(EventKind::MemfdCreate, 80));
+        assert!(!p.groups.contains_key(&key(80)));
+    }
+
+    #[test]
+    fn a_box_member_is_scored_but_never_given_a_scope_job() {
+        let (mut p, _d) = pipeline("joined-enforce");
+        p.mode = Mode::Enforce;
+        p.handle(&exec(60, "/tmp/x", 0));
+        p.handle(&ev(EventKind::MemfdCreate, 60));
+        p.handle(&exec(60, "/memfd:x (deleted)", EXEC_MEMFD | EXEC_FROM_TMP));
+        let g = p.groups[&key(60)].clone();
+        assert!(!p.to_enforce.is_empty(), "the tree itself is quarantined");
+        p.to_enforce.clear();
+        let mut e = exec(70, "/usr/sbin/criu", 0);
+        e.cgroup_id = 777;
+        p.handle(&e);
+        p.handle(&fork(70, 71));
+        p.handle(&ev(EventKind::Exit, 70));
+        p.joined.lock().unwrap().push((777, g.clone()));
+        // It scores and is recorded, then exits before any job could run:
+        // nothing may have asked for it to be moved.
+        p.handle(&ev(EventKind::MemfdCreate, 71));
+        p.handle(&ev(EventKind::Exit, 71));
+        let id = crate::incident::IncidentId(g);
+        assert!(p
+            .store()
+            .timeline(&id)
+            .unwrap()
+            .iter()
+            .any(|l| l["tgid"] == 71));
+        assert!(p.to_enforce.is_empty(), "{:?}", p.to_enforce.len());
+    }
+
+    #[test]
     fn a_rising_tier_is_always_recorded() {
         let (mut p, _d) = pipeline("rise");
         // Shell at 65 (throttle), then a ptrace in the same process: 110.
@@ -2352,8 +2437,10 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::sync_channel::<RecordJob>(256);
         p.incidents.tx = Some(tx);
         split_chain(&mut p, 80, 81, 80);
-        for (dec, tree, mode, id) in rx.try_iter() {
-            p.store().record_as(&dec, &tree, mode, Some(&id)).unwrap();
+        for (dec, tree, mode, id, in_box) in rx.try_iter() {
+            p.store()
+                .record_as(&dec, &tree, mode, Some(&id), in_box)
+                .unwrap();
         }
         let log = d.0.with_extension("jsonl");
         let text = std::fs::read_to_string(&log).unwrap();
